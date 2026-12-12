@@ -32,7 +32,7 @@ const SHEET_NAMES = {
 const DEVELOPER_WA = '6288228511309';
 
 // Versi backend. Berguna untuk memastikan deployment Apps Script sudah diperbarui.
-const API_VERSION = '2026-11-19-recovery-1';
+const API_VERSION = '2026-12-12-duplicate-fix';
 
 /**
  * Menu Kustom di Google Sheets
@@ -43,6 +43,7 @@ function onOpen() {
     ui.createMenu('POS Teras Foodies')
       .addItem('🚀 Setup / Perbarui Database', 'setupDatabase')
       .addItem('🔧 Perbaiki Format Tanggal Transaksi', 'repairTransactionDates')
+      .addItem('🧹 Bersihkan Transaksi Duplikat', 'removeDuplicateTransactions')
       .addSeparator()
       .addItem('➕ Tambah Menu Chocolatos', 'tambahMenuChocolatos')
       .addToUi();
@@ -728,6 +729,23 @@ function getTransactionIdSet(sheetTrx) {
 }
 
 /**
+ * Membuat sidik jari isi baris sheet untuk mendeteksi baris duplikat identik
+ * (mis. hasil retry sinkronisasi yang sempat tersimpan dua kali).
+ */
+function getSheetRowSignature(row) {
+  const parts = [];
+  for (let i = 0; i < row.length; i++) {
+    const v = row[i];
+    if (v instanceof Date) {
+      parts.push(v.getTime());
+    } else {
+      parts.push(String(v === null || v === undefined ? '' : v).replace(/^'+/, '').trim());
+    }
+  }
+  return parts.join('|');
+}
+
+/**
  * Inti penyimpanan transaksi. Tidak mengembalikan JSON agar bisa dipakai
  * oleh simpan tunggal maupun batch sync.
  * @return {{id: string, duplicate: boolean}}
@@ -747,11 +765,32 @@ function saveTransactionRecord(trx, existingIdsSet) {
     throw new Error('Sheet Transaksi atau Detail belum tersedia.');
   }
 
-  const ids = existingIdsSet || getTransactionIdSet(sheetTrx);
-  if (ids.has(trxId)) {
-    return { id: trxId, duplicate: true };
+  // Lock global per eksekusi: mencegah request online dan retry sync menulis
+  // ID transaksi yang sama secara bersamaan (penyebab baris duplikat).
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (lockErr) {
+    throw new Error('Server sedang sibuk menyimpan transaksi. Silakan coba lagi.');
   }
 
+  try {
+    // Selalu baca ulang ID di dalam lock agar pemeriksaan idempoten akurat.
+    const ids = getTransactionIdSet(sheetTrx);
+    if (ids.has(trxId)) {
+      return { id: trxId, duplicate: true };
+    }
+    return writeTransactionRecord_(trx, trxId, ss, sheetTrx, sheetDetail, sheetMenu);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Menulis header transaksi + detail + mutasi stok.
+ * Selalu dipanggil dari saveTransactionRecord() di dalam ScriptLock.
+ */
+function writeTransactionRecord_(trx, trxId, ss, sheetTrx, sheetDetail, sheetMenu) {
   const now = new Date();
   const rawTgl = trx.tanggal || formatDateIndo(now);
   const tgl = "'" + String(rawTgl).replace(/^'+/, '');
@@ -778,7 +817,6 @@ function saveTransactionRecord(trx, existingIdsSet) {
   ];
   sheetTrx.appendRow(rowTrx);
   const headerRow = sheetTrx.getLastRow();
-  ids.add(trxId);
 
   // 2. Simpan baris rincian detail item secara batch
   const detailRows = [];
@@ -811,7 +849,6 @@ function saveTransactionRecord(trx, existingIdsSet) {
         sheetDetail.deleteRows(detailStartRow, detailLastRow - detailStartRow + 1);
       }
       sheetTrx.deleteRow(headerRow);
-      ids.delete(trxId);
     } catch (rollbackErr) {
       Logger.log('Gagal rollback transaksi parsial ' + trxId + ': ' + rollbackErr.message);
     }
@@ -1039,6 +1076,8 @@ function handleGetReports(dateFilter) {
   let totalQris = 0;
   let totalTransfer = 0;
   const listTrx = [];
+  const seenTrxSignatures = new Set();
+  const duplicateTrxIds = new Set();
 
   for (let i = 0; i < rawTrx.length; i++) {
     const row = rawTrx[i];
@@ -1075,6 +1114,15 @@ function handleGetReports(dateFilter) {
     const isMatched = isAll || (!!filterIso && rowIso === filterIso);
 
     if (isMatched) {
+      // Abaikan baris duplikat identik (mis. retry sinkronisasi lama) agar
+      // omzet dan jumlah transaksi tidak terhitung dua kali.
+      const rowSignature = getSheetRowSignature(row);
+      if (seenTrxSignatures.has(rowSignature)) {
+        duplicateTrxIds.add(trxId);
+        continue;
+      }
+      seenTrxSignatures.add(rowSignature);
+
       const totalAkhir = Number(row[9]) || 0;
       const metode = String(row[5]).trim().toLowerCase();
 
@@ -1107,11 +1155,20 @@ function handleGetReports(dateFilter) {
   if (sheetDetail && sheetDetail.getLastRow() > 1) {
     const rawDetail = sheetDetail.getRange(2, 1, sheetDetail.getLastRow() - 1, 9).getValues();
     const validTrxIds = new Set(listTrx.map(t => t.id));
+    const seenDuplicateDetailSignatures = new Set();
 
     for (let j = 0; j < rawDetail.length; j++) {
       const dRow = rawDetail[j];
       const trxId = String(dRow[1]);
       if (validTrxIds.has(trxId)) {
+        // Hanya untuk ID yang transaksinya terdeteksi duplikat: lewati
+        // baris detail yang isinya identik dengan baris sebelumnya.
+        if (duplicateTrxIds.has(trxId)) {
+          const detailSignature = getSheetRowSignature(dRow);
+          if (seenDuplicateDetailSignatures.has(detailSignature)) continue;
+          seenDuplicateDetailSignatures.add(detailSignature);
+        }
+
         const nama = String(dRow[3]) + (dRow[4] ? ' (' + dRow[4] + ')' : '');
         const qty = Number(dRow[6]) || 0;
         const subtotal = Number(dRow[7]) || 0;
@@ -1303,6 +1360,8 @@ function handleGetExportReport(params) {
   };
 
   const orderTypeBreakdown = {};
+  const seenTrxSignatures = new Set();
+  const duplicateTrxIds = new Set();
 
   for (let i = 0; i < rawTrx.length; i++) {
     const row = rawTrx[i];
@@ -1322,6 +1381,14 @@ function handleGetExportReport(params) {
     }
 
     if (isMatch) {
+      // Abaikan baris duplikat identik agar omzet ekspor tidak dobel.
+      const rowSignature = getSheetRowSignature(row);
+      if (seenTrxSignatures.has(rowSignature)) {
+        duplicateTrxIds.add(trxId);
+        continue;
+      }
+      seenTrxSignatures.add(rowSignature);
+
       validTrxIds.add(trxId);
       totalTransaksi++;
 
@@ -1408,11 +1475,19 @@ function handleGetExportReport(params) {
     for (let t = 0; t < matchedTrxList.length; t++) {
       trxMetaMap[matchedTrxList[t].id] = matchedTrxList[t];
     }
+    const seenDuplicateDetailSignatures = new Set();
 
     for (let d = 0; d < rawDetail.length; d++) {
       const dRow = rawDetail[d];
       const tId = String(dRow[1] || '').trim();
       if (validTrxIds.has(tId)) {
+        // Lewati detail duplikat untuk ID transaksi yang terdeteksi dobel.
+        if (duplicateTrxIds.has(tId)) {
+          const detailSignature = getSheetRowSignature(dRow);
+          if (seenDuplicateDetailSignatures.has(detailSignature)) continue;
+          seenDuplicateDetailSignatures.add(detailSignature);
+        }
+
         const detailId = String(dRow[0] || (tId + '-' + (d + 1)));
         const menuId = String(dRow[2] || '');
         const namaMenu = String(dRow[3] || '');
@@ -1630,6 +1705,137 @@ function repairTransactionDates() {
     }
   }
   return { status: 'success', message: 'Berhasil menormalkan tanggal ' + updatedCount + ' transaksi.', updated: updatedCount };
+}
+
+/**
+ * Membersihkan baris transaksi duplikat identik (hasil retry sinkronisasi lama).
+ * Aman: hanya menghapus salinan yang isinya persis sama. Transaksi berbeda
+ * yang kebetulan memakai ID sama (bentrok ID) TIDAK dihapus.
+ * Jalankan dari menu "POS Teras Foodies" atau editor Apps Script.
+ */
+function removeDuplicateTransactions() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetTrx = ss.getSheetByName(SHEET_NAMES.TRANSAKSI);
+  const sheetDetail = ss.getSheetByName(SHEET_NAMES.DETAIL);
+
+  if (!sheetTrx || sheetTrx.getLastRow() <= 1) {
+    ui.alert('Tidak ada data transaksi untuk diperiksa.');
+    return;
+  }
+
+  const preview = buildDuplicateCleanupPlan_(ss, sheetTrx, sheetDetail);
+  if (preview.trxRows.length === 0) {
+    ui.alert('Tidak ada baris transaksi duplikat yang perlu dihapus.');
+    return;
+  }
+
+  const collisionNote = preview.collisionIds.length > 0
+    ? '\n\nCatatan: ' + preview.collisionIds.length + ' ID dipakai oleh transaksi berbeda (bentrok ID, bukan duplikat) dan TIDAK dihapus:\n' + preview.collisionIds.join(', ')
+    : '';
+
+  const answer = ui.alert(
+    'Bersihkan Transaksi Duplikat',
+    'Ditemukan ' + preview.trxRows.length + ' baris transaksi duplikat senilai Rp' +
+      preview.duplicateOmzet.toLocaleString('id-ID') + ' dan ' +
+      preview.detailRows.length + ' baris detail duplikat.\n\n' +
+      'Salinan pertama dipertahankan, hanya baris berlebih yang dihapus.' + collisionNote +
+      '\n\nLanjutkan?',
+    ui.ButtonSet.YES_NO
+  );
+  if (answer !== ui.Button.YES) return;
+
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (lockErr) {
+    ui.alert('Gagal mendapatkan lock. Coba lagi beberapa saat.');
+    return;
+  }
+
+  try {
+    // Hitung ulang tepat sebelum menghapus agar nomor baris tetap valid.
+    const plan = buildDuplicateCleanupPlan_(ss, sheetTrx, sheetDetail);
+    plan.trxRows.slice().sort(function (a, b) { return b - a; }).forEach(function (rowNum) {
+      sheetTrx.deleteRow(rowNum);
+    });
+    if (sheetDetail) {
+      plan.detailRows.slice().sort(function (a, b) { return b - a; }).forEach(function (rowNum) {
+        sheetDetail.deleteRow(rowNum);
+      });
+    }
+    SpreadsheetApp.flush();
+    ui.alert('Selesai. ' + plan.trxRows.length + ' transaksi dan ' + plan.detailRows.length + ' detail duplikat dihapus.');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Menyusun rencana pembersihan duplikat tanpa mengubah data.
+ */
+function buildDuplicateCleanupPlan_(ss, sheetTrx, sheetDetail) {
+  const lastTrxRow = sheetTrx.getLastRow();
+  const trxValues = lastTrxRow > 1 ? sheetTrx.getRange(2, 1, lastTrxRow - 1, 15).getValues() : [];
+
+  const seen = new Set();
+  const trxRows = [];
+  const duplicateIds = new Set();
+  const signaturesById = {};
+
+  for (let i = 0; i < trxValues.length; i++) {
+    const row = trxValues[i];
+    const id = String(row[0] || '').trim();
+    if (!id) continue;
+
+    const signature = getSheetRowSignature(row);
+    if (!signaturesById[id]) signaturesById[id] = new Set();
+    signaturesById[id].add(signature);
+
+    if (seen.has(signature)) {
+      trxRows.push(i + 2);
+      duplicateIds.add(id);
+    } else {
+      seen.add(signature);
+    }
+  }
+
+  const collisionIds = Object.keys(signaturesById).filter(function (id) {
+    return signaturesById[id].size > 1;
+  });
+
+  const detailRows = [];
+  if (sheetDetail && sheetDetail.getLastRow() > 1 && duplicateIds.size > 0) {
+    const lastDetailRow = sheetDetail.getLastRow();
+    const detailValues = sheetDetail.getRange(2, 1, lastDetailRow - 1, 9).getValues();
+    const seenDetail = new Set();
+
+    for (let d = 0; d < detailValues.length; d++) {
+      const dRow = detailValues[d];
+      const trxId = String(dRow[1] || '').trim();
+      if (!duplicateIds.has(trxId)) continue;
+
+      const signature = getSheetRowSignature(dRow);
+      if (seenDetail.has(signature)) {
+        detailRows.push(d + 2);
+      } else {
+        seenDetail.add(signature);
+      }
+    }
+  }
+
+  let duplicateOmzet = 0;
+  for (let r = 0; r < trxRows.length; r++) {
+    duplicateOmzet += Number(trxValues[trxRows[r] - 2][9]) || 0;
+  }
+
+  return {
+    trxRows: trxRows,
+    detailRows: detailRows,
+    duplicateIds: Array.from(duplicateIds),
+    collisionIds: collisionIds,
+    duplicateOmzet: duplicateOmzet
+  };
 }
 
 /**
