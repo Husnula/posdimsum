@@ -740,23 +740,6 @@ const App = {
   },
 
   /**
-   * Helper membalik format tanggal DD/MM/YYYY <-> MM/DD/YYYY
-   * Memitigasi inkonsistensi spreadsheet Google Sheets ber-locale US
-   */
-  swapDayMonth(dateStr) {
-    if (!dateStr || typeof dateStr !== 'string') return dateStr;
-    const parts = dateStr.trim().split('/');
-    if (parts.length !== 3) return dateStr;
-    const d = parseInt(parts[0], 10);
-    const m = parseInt(parts[1], 10);
-    const y = parts[2];
-    if (d >= 1 && d <= 12 && m >= 1 && m <= 12) {
-      return `${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}/${y}`;
-    }
-    return dateStr;
-  },
-
-  /**
    * Verifikasi Kunci Keamanan Pemilik (alfian1991)
    * Mengamankan Rekap Penjualan dan Kelola Menu & Stok
    */
@@ -1146,25 +1129,34 @@ const App = {
 
   /**
    * Memeriksa apakah sebuah transaksi lokal termasuk dalam periode rekap aktif.
-   * Mendukung tanggal di properti `tanggal` maupun yang tertanam di ID transaksi.
+   * Tanggal transaksi diambil dari ID (TRF-YYYYMMDD) yang tidak ambigu, atau
+   * dari properti `tanggal` (DD/MM/YYYY) sebagai cadangan. Komparasi dilakukan
+   * secara eksplisit tanpa menukar hari/bulan, karena tanggal 1-12 akan
+   * saling tertukar bila DD/MM dibandingkan dua arah.
    */
   localTransactionMatchesPeriod(t, filterParam, targetDateOverride) {
     if (!t) return false;
     if (filterParam === 'all') return true;
 
-    const todayStr = this.getTodayIndoDate();
-    const customStr = this.isoToIndoDate(this.currentReportCustomDate);
-    const targetDate = targetDateOverride || ((filterParam === 'today') ? todayStr : (filterParam === 'custom' ? customStr : ''));
-    const swappedTarget = this.swapDayMonth(targetDate);
-
-    const tgl = String(t.tanggal || '').replace(/^'+/, '').trim();
-    let idDate = '';
-    const match = String(t.id || '').match(/(?:TRF|TRX|INV)-?(\d{4})(\d{2})(\d{2})/i);
-    if (match) {
-      idDate = `${match[3]}/${match[2]}/${match[1]}`;
+    let targetIndo = targetDateOverride;
+    if (!targetIndo) {
+      if (filterParam === 'today') targetIndo = this.getTodayIndoDate();
+      else if (filterParam === 'custom') targetIndo = this.isoToIndoDate(this.currentReportCustomDate);
+      else return false;
     }
 
-    return (tgl === targetDate || tgl === swappedTarget || (idDate && (idDate === targetDate || idDate === swappedTarget)));
+    const targetIso = this.indoToIsoDate(String(targetIndo).replace(/^'+/, '').trim());
+    if (!targetIso) return false;
+
+    let idIso = '';
+    const match = String(t.id || '').match(/(?:TRF|TRX|INV)-?(\d{4})(\d{2})(\d{2})/i);
+    if (match) {
+      idIso = `${match[1]}-${match[2]}-${match[3]}`;
+    }
+
+    // ID transaksi paling akurat; kolom tanggal hanya cadangan bila ID tanpa tanggal.
+    const tglIso = this.indoToIsoDate(String(t.tanggal || '').replace(/^'+/, '').trim());
+    return idIso ? (idIso === targetIso) : (tglIso === targetIso);
   },
 
   /**
@@ -1320,24 +1312,10 @@ const App = {
       }
     }
 
-    // Auto-fallback resilien: Jika backend mengembalikan 0 transaksi karena bug perbedaan locale spreadsheet Google Sheets (DD/MM tertukar untuk tanggal 1-12)
-    if (navigator.onLine && (!reportData || reportData.totalTransaksi === 0) && (filterParam === 'today' || filterParam === 'custom')) {
-      const targetDate = (filterParam === 'today') ? this.getTodayIndoDate() : this.isoToIndoDate(this.currentReportCustomDate);
-      const swapped = this.swapDayMonth(targetDate);
-      if (swapped && swapped !== targetDate) {
-        try {
-          const fallbackRes = await fetch(`${apiUrl}?action=getReports&period=custom&date=${encodeURIComponent(swapped)}`);
-          const fallbackJson = await fallbackRes.json();
-          if (fallbackJson.status === 'success' && fallbackJson.data && fallbackJson.data.totalTransaksi > 0) {
-            reportData = fallbackJson.data;
-            // Kembalikan label periode agar tetap menampilkan tanggal yang dipilih kasir
-            reportData.tanggal = (filterParam === 'today') ? `Hari Ini (${targetDate})` : targetDate;
-          }
-        } catch (err) {
-          console.warn('Fallback swapped date query error:', err);
-        }
-      }
-    }
+    // Catatan: tidak ada lagi fallback "tanggal dibalik" (DD/MM <-> MM/DD).
+    // Untuk tanggal 1-12 kedua format valid, sehingga fallback itu bisa
+    // menampilkan data dari tanggal lain (mis. rekap 11 Des menarik data 12 Nov).
+    // Jika server mengembalikan 0, angka 0 itulah yang benar untuk tanggal tsb.
 
     if (!reportData) {
       reportData = await this.buildLocalReportFallback(filterParam);

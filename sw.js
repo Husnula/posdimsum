@@ -1,9 +1,9 @@
 /**
- * Service Worker POS Teras Foodies (v9)
+ * Service Worker POS Teras Foodies (v10)
  * Mendukung instalasi PWA lintas platform (Desktop, Android, iOS/iPadOS) & akses offline penuh
  */
 
-const CACHE_NAME = 'teras-foodies-pos-v9';
+const CACHE_NAME = 'teras-foodies-pos-v10';
 
 // Aset inti lokal yang wajib tersedia saat offline
 const CORE_ASSETS = [

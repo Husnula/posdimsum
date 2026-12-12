@@ -30,4 +30,18 @@ describe('Filter periode transaksi lokal (rekap)', () => {
 
     expect(App.localTransactionMatchesPeriod(trx, 'custom', '19/11/2026')).toBe(true);
   });
+
+  it('tidak mencampur tanggal yang hanya kebetulan terbalik (11/12 vs 12/11)', () => {
+    const trx = { id: 'TRF-20261112-1019', tanggal: '12/11/2026' };
+
+    // Ini regresi bug: rekap 11/12 sempat menampilkan transaksi 12/11.
+    expect(App.localTransactionMatchesPeriod(trx, 'custom', '11/12/2026')).toBe(false);
+    expect(App.localTransactionMatchesPeriod(trx, 'custom', '12/11/2026')).toBe(true);
+  });
+
+  it('menolak kolom tanggal terbalik bila ID tidak memuat tanggal', () => {
+    const trx = { id: 'TRF-CUSTOM-3', tanggal: '12/11/2026' };
+
+    expect(App.localTransactionMatchesPeriod(trx, 'custom', '11/12/2026')).toBe(false);
+  });
 });

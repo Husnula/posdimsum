@@ -1001,11 +1001,20 @@ function handleSyncBatchTransactions(items) {
 function handleGetReports(dateFilter) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const isAll = (!dateFilter || dateFilter === 'all');
+  const now = new Date();
   const todayStr = getTodayFormatted();
+  const todayIso = Utilities.formatDate(now, 'Asia/Jakarta', 'yyyy-MM-dd');
   const cleanFilter = String(dateFilter || '').replace(/^'+/, '').trim();
-  const swappedFilter = swapDayMonthStr(cleanFilter);
-  const isTodayQuery = (!isAll && (cleanFilter === todayStr || swappedFilter === todayStr));
-  let labelPeriode = isAll ? 'Semua Penjualan (All-Time)' : cleanFilter;
+
+  // Filter tanggal aplikasi selalu dikirim sebagai DD/MM/YYYY.
+  // Normalisasi ke ISO agar perbandingan tidak ambigu. JANGAN membandingkan
+  // versi "swap" DD/MM <-> MM/DD: untuk tanggal 1-12 kedua format valid dan
+  // membuat data tanggal lain ikut tampil (mis. rekap 11/12 menarik data 12/11).
+  const filterIso = isAll ? '' : toIsoDateStr(cleanFilter);
+  const isTodayQuery = (!isAll && filterIso === todayIso);
+  let labelPeriode = isAll
+    ? 'Semua Penjualan (All-Time)'
+    : (isoToDisplayDate(filterIso) || cleanFilter);
   if (isTodayQuery) {
     labelPeriode = `Hari Ini (${todayStr})`;
   }
@@ -1035,9 +1044,11 @@ function handleGetReports(dateFilter) {
     const row = rawTrx[i];
     const trxId = String(row[0] || '').trim();
     let idDate = '';
+    let idIso = '';
     const idMatch = trxId.match(/(?:TRF|TRX|INV)-?(\d{4})(\d{2})(\d{2})/i);
     if (idMatch) {
       idDate = `${idMatch[3]}/${idMatch[2]}/${idMatch[1]}`;
+      idIso = `${idMatch[1]}-${idMatch[2]}-${idMatch[3]}`;
     }
     let tgl = row[1];
     if (tgl instanceof Date) {
@@ -1047,7 +1058,9 @@ function handleGetReports(dateFilter) {
     }
 
     const actualDate = idDate || tgl;
-    const swappedTgl = swapDayMonthStr(tgl);
+    // ID transaksi (TRF-YYYYMMDD) adalah sumber tanggal paling akurat.
+    // Kolom Tanggal hanya dipakai bila ID tidak menyimpan tanggal.
+    const rowIso = idIso || toIsoDateStr(tgl);
 
     let jamClean = '';
     if (row[2] instanceof Date) {
@@ -1058,11 +1071,8 @@ function handleGetReports(dateFilter) {
       jamClean = timeMatch ? timeMatch[1] : rawJamStr;
     }
 
-    // Cocokkan tanggal
-    const isMatched = isAll ||
-      (idDate && (idDate === cleanFilter || idDate === swappedFilter)) ||
-      (tgl && (tgl === cleanFilter || tgl === swappedFilter)) ||
-      (swappedTgl && (swappedTgl === cleanFilter || swappedTgl === swappedFilter));
+    // Cocokkan tanggal hanya secara eksplisit (ISO), tanpa toleransi swap.
+    const isMatched = isAll || (!!filterIso && rowIso === filterIso);
 
     if (isMatched) {
       const totalAkhir = Number(row[9]) || 0;
@@ -1565,8 +1575,9 @@ function getEmptyReport(date) {
 }
 
 /**
- * Helper membalik format tanggal DD/MM/YYYY <-> MM/DD/YYYY
- * Mengatasi inkonsistensi locale US vs Indo di spreadsheet Google Sheets
+ * @deprecated Jangan dipakai untuk pencocokan tanggal rekap.
+ * Membalik DD/MM <-> MM/DD membuat tanggal 1-12 saling tertukar
+ * (mis. 11/12 dianggap sama dengan 12/11). Gunakan ID transaksi (YYYYMMDD).
  */
 function swapDayMonthStr(dateStr) {
   if (!dateStr || typeof dateStr !== 'string') return '';
